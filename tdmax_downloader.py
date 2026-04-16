@@ -33,6 +33,7 @@ Uso:
 
 import argparse
 import calendar
+import os
 import re
 import sqlite3
 import time
@@ -41,14 +42,17 @@ from pathlib import Path
 
 import pandas as pd
 from bs4 import BeautifulSoup
+from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
 # ── CONFIGURACAO ─────────────────────────────────────────────────────────────
 
-BASE_URL  = "https://max00489.itstransdata.com/TDMaxReports"
+load_dotenv(Path(__file__).parent / ".env")
+
+BASE_URL  = os.environ["TDMAX_BASE_URL"]
 LOGIN_URL = f"{BASE_URL}/UserSecurity/Login"
-USUARIO   = "prefeitura"
-SENHA     = "Transporteemergencial1!"
+USUARIO   = os.environ["TDMAX_USUARIO"]
+SENHA     = os.environ["TDMAX_SENHA"]
 DB_PATH   = Path(__file__).parent / "demanda.db"
 DL_DIR    = Path(__file__).parent / "downloads"
 SS_DIR    = Path(__file__).parent / "screenshots"
@@ -383,8 +387,8 @@ def pipeline_anual(ano: int, headless: bool = True):
 
 # ── VIAGENS POR LINHA: NAVEGACAO ─────────────────────────────────────────────
 
-EMPRESA_ID   = "34108"   # SANCETUR - SANTA CECILIA TURISMO LTDA (SOU Transportes)
-GRUPO_LINHA  = "1"       # Todas as linhas
+EMPRESA_ID   = os.environ["TDMAX_EMPRESA_ID"]
+GRUPO_LINHA  = os.environ.get("TDMAX_GRUPO_LINHA", "1")
 
 
 def obter_htmls_viagens(context, data_ini: str, data_fim: str) -> list:

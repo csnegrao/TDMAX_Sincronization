@@ -5,7 +5,8 @@
 
 # Credenciais e configurações locais
 .env
-*.env.*
+.env.local
+.env.*.local
 
 # PDFs e relatórios baixados (dados brutos)
 *.pdf
