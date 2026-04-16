@@ -1,0 +1,44 @@
+# Banco de dados (contém dados sensíveis / grande demais)
+*.db
+*.db-shm
+*.db-wal
+
+# Credenciais e configurações locais
+.env
+*.env.*
+
+# PDFs e relatórios baixados (dados brutos)
+*.pdf
+*.xlsx
+*.zip
+
+# Gráficos gerados (reproduzíveis via script)
+analise_graficos/
+grafico_*.png
+*.png
+
+# Pasta de downloads e screenshots do Playwright
+downloads/
+screenshots/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+
+# IDEs
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# Claude Code
+.claude/
