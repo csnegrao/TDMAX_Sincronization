@@ -29,6 +29,14 @@ Uso:
   python tdmax_downloader.py --viagens              # Viagens por Linha, ultimos 7 dias
   python tdmax_downloader.py --viagens --inicio 01/04/2026 --fim 13/04/2026
   python tdmax_downloader.py --viagens --mes 2026-04
+
+  python tdmax_downloader.py --passageiros-linha              # Passageiros por Linha
+  python tdmax_downloader.py --passageiros-linha --mes 2026-04
+  python tdmax_downloader.py --movimentacao                   # Horarios por viagem
+  python tdmax_downloader.py --movimentacao --mes 2026-04
+  python tdmax_downloader.py --movimentacao --ano 2025
+  python tdmax_downloader.py --mov-diario-linha --ano 2025
+  python tdmax_downloader.py --mov-diario-linha --mes 2025-01
 """
 
 import argparse
@@ -88,14 +96,59 @@ RELATORIOS = {
 
 # ── LOGIN ─────────────────────────────────────────────────────────────────────
 
+def _goto_com_retry(page, url: str, wait_selector: str | None = None,
+                    timeout: int = 45_000, tentativas: int = 3):
+    """Abre uma pagina do TDMax com retry, evitando falhas por lentidao momentanea."""
+    ultimo_erro = None
+    for tentativa in range(1, tentativas + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            if wait_selector:
+                page.wait_for_selector(wait_selector, state="visible", timeout=timeout)
+            else:
+                page.wait_for_load_state("domcontentloaded", timeout=timeout)
+            return
+        except PWTimeout as exc:
+            ultimo_erro = exc
+            print(f"[!] Timeout abrindo {url} (tentativa {tentativa}/{tentativas})")
+
+    raise ultimo_erro
+
 def login(page):
     """Login no sistema TDMax. Campos: login + senha."""
-    page.goto(LOGIN_URL, wait_until="networkidle", timeout=30_000)
+    abriu_login = False
+    for url in (LOGIN_URL, BASE_URL):
+        try:
+            _goto_com_retry(page, url)
+            page.wait_for_function(
+                "() => !!document.querySelector(\"input[name='login']\") "
+                "|| window.location.pathname.toLowerCase().includes('/home/index')",
+                timeout=20_000,
+            )
+            abriu_login = True
+            break
+        except PWTimeout:
+            print(f"[!] Falha ao abrir {url}. Tentando rota alternativa...")
+
+    if not abriu_login:
+        raise PWTimeout("Nao foi possivel carregar a tela de login do TDMax.")
+
+    # Se a sessao ja estiver autenticada, evita novo submit.
+    if "/Home/Index" in page.url:
+        print(f"[OK] Sessao ativa -- {page.url}")
+        return
+
     # Campos corretos: name='login' e name='senha'
+    page.wait_for_selector("input[name='login']", state="visible", timeout=20_000)
     page.fill("input[name='login']",  USUARIO)
     page.fill("input[name='senha']",  SENHA)
     page.click("button[type='submit']")
-    page.wait_for_load_state("networkidle", timeout=20_000)
+    page.wait_for_function(
+        "() => window.location.pathname.toLowerCase().includes('/home/index') "
+        "|| !document.querySelector(\"input[name='login']\")",
+        timeout=30_000,
+    )
+    page.wait_for_load_state("domcontentloaded", timeout=20_000)
     print(f"[OK] Login -- {page.url}")
 
 
@@ -114,7 +167,7 @@ def obter_html_relatorio(context, report_id: int,
 
     rp = context.new_page()
     url = f"{BASE_URL}/Report/{report_id}"
-    rp.goto(url, wait_until="networkidle", timeout=30_000)
+    _goto_com_retry(rp, url, "#DataIni")
     print(f"[OK] /Report/{report_id} carregado")
 
     # Preenche datas via JavaScript (bypassa jQuery datepicker)
@@ -126,14 +179,14 @@ def obter_html_relatorio(context, report_id: int,
 
     # Clica Visualizar
     rp.click("button[type='submit']")
-    rp.wait_for_load_state("networkidle", timeout=30_000)
+    rp.wait_for_load_state("domcontentloaded", timeout=10_000)
     time.sleep(2)
 
     # Aceita modal LGPD "Dados Pessoais" se aparecer
     try:
         rp.locator("a:has-text('SIM')").first.click(timeout=6_000)
         print("[OK] Modal LGPD aceito")
-        rp.wait_for_load_state("networkidle", timeout=20_000)
+        rp.wait_for_load_state("domcontentloaded", timeout=10_000)
         time.sleep(2)
     except PWTimeout:
         pass  # Modal nao apareceu, continua
@@ -399,7 +452,7 @@ def obter_htmls_viagens(context, data_ini: str, data_fim: str) -> list:
     data_ini / data_fim: formato DD/MM/AAAA
     """
     rp = context.new_page()
-    rp.goto(f"{BASE_URL}/Report/459", wait_until="networkidle", timeout=30_000)
+    _goto_com_retry(rp, f"{BASE_URL}/Report/459", "#DataIni")
     print("[OK] /Report/459 (Viagens por Linha) carregado")
 
     # Datas via JS (sem campos Hora neste relatorio)
@@ -412,14 +465,14 @@ def obter_htmls_viagens(context, data_ini: str, data_fim: str) -> list:
     print(f"[OK] Datas: {data_ini} a {data_fim}  |  Empresa={EMPRESA_ID}  Grupo={GRUPO_LINHA}")
 
     rp.click("button[type='submit']")
-    rp.wait_for_load_state("networkidle", timeout=30_000)
+    rp.wait_for_load_state("domcontentloaded", timeout=10_000)
     time.sleep(2)
 
     # Modal LGPD
     try:
         rp.locator("a:has-text('SIM')").first.click(timeout=6_000)
         print("[OK] Modal LGPD aceito")
-        rp.wait_for_load_state("networkidle", timeout=20_000)
+        rp.wait_for_load_state("domcontentloaded", timeout=10_000)
         time.sleep(2)
     except PWTimeout:
         pass
@@ -450,7 +503,7 @@ def obter_htmls_viagens(context, data_ini: str, data_fim: str) -> list:
             if next_btn.get_attribute("disabled") is not None:
                 break
             next_btn.click(timeout=5_000)
-            rp.wait_for_load_state("networkidle", timeout=20_000)
+            rp.wait_for_load_state("domcontentloaded", timeout=10_000)
             time.sleep(1)
             # Verifica se pagina realmente mudou
             try:
@@ -664,6 +717,675 @@ def pipeline_viagens_mensal(ano_mes: str, headless: bool = True):
     return pipeline_viagens(ini, fim, headless=headless)
 
 
+# ── PASSAGEIROS POR LINHA: Report 226 ────────────────────────────────────────
+
+def _obter_htmls_paginado(context, report_id: int, data_ini: str, data_fim: str,
+                          sinal: str = "Total", debug_prefix: str = "debug") -> list:
+    """
+    Abre /Report/<id>, preenche form (datas + dropdowns opcionais),
+    navega todas as paginas do ReportViewer e retorna lista de HTMLs.
+    """
+    rp = context.new_page()
+    _goto_com_retry(rp, f"{BASE_URL}/Report/{report_id}", "#DataIni")
+    print(f"[OK] /Report/{report_id} carregado")
+
+    rp.evaluate(f"document.getElementById('DataIni').value = '{data_ini}'")
+    rp.evaluate(f"document.getElementById('DataFim').value  = '{data_fim}'")
+    for fld, val in [("Hora_DataIni", "00:00"), ("Hora_DataFim", "23:59")]:
+        try:
+            rp.evaluate(f"document.getElementById('{fld}').value = '{val}'")
+        except Exception:
+            pass
+    for sel, val in [("#GrupoLinhaID", GRUPO_LINHA), ("#EmpresaID", EMPRESA_ID)]:
+        try:
+            rp.select_option(sel, value=val)
+        except Exception:
+            pass
+    print(f"[OK] Datas: {data_ini} a {data_fim}")
+
+    rp.click("button[type='submit']")
+    rp.wait_for_load_state("domcontentloaded", timeout=10_000)
+    time.sleep(2)
+
+    try:
+        rp.locator("a:has-text('SIM')").first.click(timeout=6_000)
+        print("[OK] Modal LGPD aceito")
+        rp.wait_for_load_state("domcontentloaded", timeout=10_000)
+        time.sleep(2)
+    except PWTimeout:
+        pass
+
+    try:
+        rp.wait_for_selector(f"td:has-text('{sinal}')", timeout=30_000)
+        time.sleep(1)
+    except PWTimeout:
+        print(f"[!] Timeout aguardando /Report/{report_id}.")
+        html = rp.content()
+        (DL_DIR / f"{debug_prefix}_timeout.html").write_text(html, encoding="utf-8")
+        rp.close()
+        return []
+
+    paginas = []
+    while True:
+        paginas.append(rp.content())
+        print(f"[i] Pagina {len(paginas)} capturada")
+        try:
+            btn = rp.locator("input[title='Pagina siguiente']").first
+            if btn.get_attribute("disabled") is not None:
+                break
+
+            # Lê o número da página atual ANTES de clicar para poder
+            # detectar a troca real de conteúdo (evita capturar a mesma
+            # página duas vezes quando o wait_for_selector dispara no
+            # conteúdo antigo ainda presente no DOM)
+            try:
+                pagina_atual = int(
+                    rp.locator("input[size='3']").first.input_value(timeout=2_000)
+                )
+            except Exception:
+                pagina_atual = len(paginas)
+
+            btn.click(timeout=5_000)
+            rp.wait_for_load_state("domcontentloaded", timeout=10_000)
+
+            # Aguarda até o indicador de página mudar (nova página carregada)
+            try:
+                rp.wait_for_function(
+                    f"() => {{ "
+                    f"  var inp = document.querySelector(\"input[size='3']\"); "
+                    f"  return inp && parseInt(inp.value) > {pagina_atual}; "
+                    f"}}",
+                    timeout=10_000,
+                )
+            except PWTimeout:
+                # Fallback: se não encontrar o indicador, usa sleep + sinal
+                time.sleep(2)
+                rp.wait_for_selector(f"td:has-text('{sinal}')", timeout=8_000)
+
+        except Exception:
+            break
+
+    rp.close()
+    print(f"[OK] {len(paginas)} pagina(s) coletadas")
+    return paginas
+
+
+def _num(s: str) -> float:
+    """Converte string numerica brasileira (ponto=milhar, virgula=decimal) para float."""
+    try:
+        return float(s.strip().replace(".", "").replace(",", "."))
+    except (ValueError, AttributeError):
+        return 0.0
+
+
+def parsear_pass_linha(htmls: list, data: str) -> "pd.DataFrame | None":
+    """
+    Parse do relatorio Demanda por Linha (226).
+
+    Estrutura real: matriz pivotada onde as LINHAS sao as colunas.
+      Header:  ['', 'Linhas', '100', '101', ..., 'Total']
+      Dados:   ['', 'Comum',  '11',  '10',  ..., '683' ]
+      Total:   ['', 'Total',  '138', '89',  ..., '5099']
+
+    Estrategia: itera todos os <tr> (inclusive aninhados), localiza o
+    header row (cells[1]=='Linhas'), depois o total row (cells[1]=='Total')
+    e emparelha os codigos com os valores. Deduplica pelo primeiro par
+    valido encontrado.
+    """
+    linha_codigos: "list | None" = None
+    passageiros: "dict" = {}
+
+    for html in htmls:
+        soup = BeautifulSoup(html, "lxml")
+
+        for row in soup.find_all("tr"):
+            cells = [td.get_text(strip=True)
+                     for td in row.find_all(["td", "th"], recursive=False)]
+
+            # Header row com codigos das linhas nas colunas
+            if len(cells) >= 3 and cells[1] == "Linhas":
+                # cells[2:-1] = codigos, cells[-1] = 'Total' (excluir)
+                if linha_codigos is None:
+                    linha_codigos = [c.strip() for c in cells[2:-1] if c.strip()]
+                continue
+
+            # Linha de total por linha (passageiros totais)
+            if linha_codigos and len(cells) >= 3 and cells[1] == "Total":
+                valores = cells[2:-1]  # exclui o total geral (ultima coluna)
+                for cod, vs in zip(linha_codigos, valores):
+                    if cod not in passageiros:
+                        passageiros[cod] = int(_num(vs))
+                # Para de processar apos o primeiro par header+total valido
+                # (a mesma tabela aparece duplicada no HTML)
+                break
+
+        if passageiros:
+            break  # encontrou em uma das paginas, para
+
+    if not passageiros:
+        if htmls:
+            arq = DL_DIR / f"debug_pass_linha_{data}.html"
+            arq.write_text(htmls[0], encoding="utf-8")
+            print(f"[!] Nenhum registro. HTML salvo: {arq.name}")
+        return None
+
+    registros = [
+        {"data": data, "linha_cod": cod, "linha_nome": cod, "passageiros": p}
+        for cod, p in passageiros.items() if p > 0
+    ]
+    if not registros:
+        return None
+
+    df = pd.DataFrame(registros).sort_values("linha_cod").reset_index(drop=True)
+    return df
+
+
+def salvar_pass_linha(df: pd.DataFrame, db_path: Path = DB_PATH):
+    """Grava passageiros_por_linha com replace por data (delete + insert)."""
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS passageiros_por_linha (
+            data        TEXT NOT NULL,
+            linha_cod   TEXT NOT NULL,
+            linha_nome  TEXT,
+            passageiros INTEGER DEFAULT 0,
+            PRIMARY KEY (data, linha_cod)
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pl_data ON passageiros_por_linha(data)"
+    )
+    # Evita sobras de linhas antigas quando o relatorio retorna menos linhas no dia.
+    for dt in df["data"].unique():
+        conn.execute("DELETE FROM passageiros_por_linha WHERE data=?", (dt,))
+
+    n = 0
+    for _, row in df.iterrows():
+        conn.execute(
+            "INSERT INTO passageiros_por_linha (data, linha_cod, linha_nome, passageiros) "
+            "VALUES (?,?,?,?)",
+            (row["data"], row["linha_cod"], row["linha_nome"], row["passageiros"])
+        )
+        n += 1
+    conn.commit()
+    conn.close()
+    print(f"[OK] passageiros_por_linha: {n} registros")
+    return n, 0
+
+
+def pipeline_pass_linha(data_ini: str, data_fim: str, headless: bool = True):
+    """Demanda por Linha (226) — dia a dia."""
+    print(f"\n{'='*60}")
+    print(f"  TDMax: Passageiros por Linha  |  {data_ini} a {data_fim}")
+    print(f"{'='*60}\n")
+
+    d_ini = datetime.strptime(data_ini, "%d/%m/%Y")
+    d_fim = datetime.strptime(data_fim, "%d/%m/%Y")
+    dias: list = []
+    d = d_ini
+    while d <= d_fim:
+        dias.append(d)
+        d += timedelta(days=1)
+
+    total_novos = total_atualiz = 0
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=headless)
+        context = browser.new_context()
+        page    = context.new_page()
+        try:
+            login(page)
+            for dia in dias:
+                data_str = dia.strftime("%d/%m/%Y")
+                data_db  = dia.strftime("%Y-%m-%d")
+                print(f"\n--- {data_str} ---")
+                htmls = _obter_htmls_paginado(context, 226, data_str, data_str,
+                                              sinal="Total", debug_prefix="debug_pl")
+                if not htmls:
+                    continue
+                df = parsear_pass_linha(htmls, data_db)
+                if df is None or df.empty:
+                    print(f"[!] Nenhum registro para {data_str}")
+                    continue
+                print(f"[i] {len(df)} linhas | {df['passageiros'].sum():,} passageiros")
+                n, a = salvar_pass_linha(df)
+                total_novos   += n
+                total_atualiz += a
+                time.sleep(1)
+        except PWTimeout as e:
+            print(f"[X] Timeout: {e}")
+        except Exception as e:
+            print(f"[X] Erro: {e}")
+            import traceback; traceback.print_exc()
+        finally:
+            context.close()
+            browser.close()
+
+    print(f"\n[OK] Concluido: {total_novos} novos + {total_atualiz} atualizados")
+    return total_novos, total_atualiz
+
+
+def pipeline_pass_linha_mensal(ano_mes: str, headless: bool = True):
+    ano, mes = map(int, ano_mes.split("-"))
+    ultimo = calendar.monthrange(ano, mes)[1]
+    ini = datetime(ano, mes, 1).strftime("%d/%m/%Y")
+    fim = datetime(ano, mes, ultimo).strftime("%d/%m/%Y")
+    return pipeline_pass_linha(ini, fim, headless=headless)
+
+
+def pipeline_pass_linha_anual(ano: int, headless: bool = True):
+    """Passageiros por Linha para o ano inteiro, mes a mes."""
+    print(f"\n{'='*60}")
+    print(f"  TDMax: Passageiros por Linha -- Ano {ano}")
+    print(f"{'='*60}")
+
+    total_novos = total_atualiz = 0
+    for mes in range(1, 13):
+        ano_mes = f"{ano}-{mes:02d}"
+        print(f"\n--- Mes {mes:02d}/{ano} ---")
+        try:
+            n, a = pipeline_pass_linha_mensal(ano_mes, headless=headless)
+            total_novos += n
+            total_atualiz += a
+        except Exception as e:
+            print(f"[X] Erro: {e}")
+        time.sleep(2)
+
+    print(f"\n[OK] Ano {ano} concluido: {total_novos} novos + {total_atualiz} atualizados")
+    return total_novos, total_atualiz
+
+
+# ── MOVIMENTACAO POR VIAGEM: Report 285 ──────────────────────────────────────
+
+def parsear_movimentacao(htmls: list, data: str) -> "pd.DataFrame | None":
+    """
+    Parse do relatorio Movimentacao por Viagem (285).
+    Extrai: data, linha_cod, linha_nome, hora (HH:MM), passageiros por viagem.
+
+    Estrutura real:
+      - Header de linha: celula unica com texto 'Linha: COD - NOME' (< 80 chars)
+      - Linha de viagem: 22 celulas onde cells[5] = 'DD/MM/YYYY HH:MM:SS' (Inicio)
+        e cells[-1] = total de passageiros na viagem
+
+    Estrategia: itera TODOS os <tr> (inclusive aninhados) em ordem de documento.
+    Atualiza contexto de linha ao encontrar header limpo; coleta viagens ao
+    encontrar linhas com datetime em cells[5].
+    """
+    RE_LINHA    = re.compile(r"Linha:\s*([0-9A-Za-z]+)\s*-\s*(.+)$")
+    RE_DATETIME = re.compile(r"^\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}$")
+
+    registros  = []
+    vistas: set = set()   # deduplicação: (linha, inicio_exato, prefixo)
+    linha_cod  = None
+    linha_nome = None
+
+    for html in htmls:
+        soup = BeautifulSoup(html, "lxml")
+
+        for row in soup.find_all("tr"):
+            cells = [td.get_text(strip=True)
+                     for td in row.find_all(["td", "th"], recursive=False)]
+
+            # Atualiza contexto de linha ao encontrar header limpo
+            for c in cells:
+                m = RE_LINHA.search(c)
+                if m:
+                    linha_cod  = m.group(1).strip()
+                    linha_nome = m.group(2).strip()
+                    break
+
+            # Linha de dados de viagem: 22+ celulas, cells[5] = datetime Inicio
+            if (linha_cod
+                    and len(cells) >= 22
+                    and RE_DATETIME.match(cells[5])):
+                inicio = cells[5]        # 'DD/MM/YYYY HH:MM:SS'
+                prefixo = cells[1]       # número do veículo
+                chave = (linha_cod, inicio, prefixo)
+                if chave in vistas:
+                    continue
+                vistas.add(chave)
+
+                hora = inicio[11:16]     # 'HH:MM'
+                try:
+                    total = int(_num(cells[-1]))
+                    registros.append({
+                        "data":        data,
+                        "linha_cod":   linha_cod,
+                        "linha_nome":  linha_nome,
+                        "hora":        hora,
+                        "passageiros": total,
+                    })
+                except (ValueError, AttributeError):
+                    pass
+
+    if not registros:
+        if htmls:
+            arq = DL_DIR / f"debug_movimentacao_{data}.html"
+            arq.write_text(htmls[0], encoding="utf-8")
+            print(f"[!] Nenhum registro. HTML salvo: {arq.name}")
+        return None
+
+    df = pd.DataFrame(registros).sort_values(["linha_cod", "hora"]).reset_index(drop=True)
+    return df
+
+
+def salvar_movimentacao(df: pd.DataFrame, db_path: Path = DB_PATH):
+    """Grava na tabela movimentacao_viagem (delete+insert por data)."""
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS movimentacao_viagem (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            data        TEXT NOT NULL,
+            linha_cod   TEXT NOT NULL,
+            linha_nome  TEXT,
+            hora        TEXT NOT NULL,
+            passageiros INTEGER DEFAULT 0
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mv_data_linha "
+        "ON movimentacao_viagem(data, linha_cod)"
+    )
+    for dt in df["data"].unique():
+        conn.execute("DELETE FROM movimentacao_viagem WHERE data=?", (dt,))
+    n = 0
+    for _, row in df.iterrows():
+        conn.execute(
+            "INSERT INTO movimentacao_viagem (data, linha_cod, linha_nome, hora, passageiros) "
+            "VALUES (?,?,?,?,?)",
+            (row["data"], row["linha_cod"], row["linha_nome"], row["hora"], row["passageiros"])
+        )
+        n += 1
+    conn.commit()
+    conn.close()
+    print(f"[OK] movimentacao_viagem: {n} registros")
+    return n
+
+
+def pipeline_movimentacao(data_ini: str, data_fim: str, headless: bool = True):
+    """Movimentacao por Viagem (285) — dia a dia."""
+    print(f"\n{'='*60}")
+    print(f"  TDMax: Movimentacao por Viagem  |  {data_ini} a {data_fim}")
+    print(f"{'='*60}\n")
+
+    d_ini = datetime.strptime(data_ini, "%d/%m/%Y")
+    d_fim = datetime.strptime(data_fim, "%d/%m/%Y")
+    dias: list = []
+    d = d_ini
+    while d <= d_fim:
+        dias.append(d)
+        d += timedelta(days=1)
+
+    total = 0
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=headless)
+        context = browser.new_context()
+        page    = context.new_page()
+        try:
+            login(page)
+            for dia in dias:
+                data_str = dia.strftime("%d/%m/%Y")
+                data_db  = dia.strftime("%Y-%m-%d")
+                print(f"\n--- {data_str} ---")
+                htmls = _obter_htmls_paginado(context, 285, data_str, data_str,
+                                              sinal="Total", debug_prefix="debug_mv")
+                if not htmls:
+                    continue
+                df = parsear_movimentacao(htmls, data_db)
+                if df is None or df.empty:
+                    print(f"[!] Nenhum registro para {data_str}")
+                    continue
+                print(f"[i] {df['linha_cod'].nunique()} linhas | {len(df)} viagens")
+                total += salvar_movimentacao(df)
+                time.sleep(1)
+        except PWTimeout as e:
+            print(f"[X] Timeout: {e}")
+        except Exception as e:
+            print(f"[X] Erro: {e}")
+            import traceback; traceback.print_exc()
+        finally:
+            context.close()
+            browser.close()
+
+    print(f"\n[OK] Concluido: {total} registros totais")
+    return total
+
+
+def pipeline_movimentacao_mensal(ano_mes: str, headless: bool = True):
+    ano, mes = map(int, ano_mes.split("-"))
+    ultimo = calendar.monthrange(ano, mes)[1]
+    ini = datetime(ano, mes, 1).strftime("%d/%m/%Y")
+    fim = datetime(ano, mes, ultimo).strftime("%d/%m/%Y")
+    return pipeline_movimentacao(ini, fim, headless=headless)
+
+
+# ── MOVIMENTO DIARIO POR LINHA: Report 331 ────────────────────────────────────
+
+COLS_MOV_DIARIO = ["Comum", "Escolar", "Funcion.", "Gratuitos", "Integ.",
+                   "Pag/Cartao", "Pagantes", "VT", "Total"]
+
+_MAPA_MOV = {
+    "Funcion.": "Funcion.", "Funcionario": "Funcion.", "Funcionário": "Funcion.",
+    "Gratuitos": "Gratuitos", "Gratuito": "Gratuitos",
+    "Integ.": "Integ.", "Integracao": "Integ.", "Integração": "Integ.",
+    "Pag/Cartao": "Pag/Cartao", "Pag/Cartão": "Pag/Cartao",
+    "Comum": "Comum", "Escolar": "Escolar",
+    "Pagantes": "Pagantes", "VT": "VT", "Vale Transporte": "VT",
+    "Total": "Total",
+}
+_RE_DATA = re.compile(r"^\d{2}/\d{2}/\d{4}$")
+_RE_LINHA_HDR = re.compile(r"Linha:\s*([0-9A-Za-z]+)\s*-\s*(.+)$")
+
+
+def parsear_mov_diario_linha(htmls: list, data_ref: str) -> "pd.DataFrame | None":
+    """
+    Parse do relatorio Movimento Diario por Linha (331).
+
+    Estrutura real — tabela plana, uma linha por codigo de linha:
+      cells[0]  = vazio
+      cells[1]  = linha_cod (ex: '010', '100') | 'Linha' (header) | 'Total'
+      cells[2]  = Comum
+      cells[3]  = Escolar
+      cells[4]  = VT
+      cells[5]  = Gratuitos
+      cells[6]  = Funcionarios -> Funcion.
+      cells[7]  = Integracao -> Integ.
+      cells[8]  = Pag/Cartao
+      cells[9]  = Soma (campo calculado — ignorado)
+      cells[10] = Pagante -> Pagantes
+      cells[11] = Poupa Fila (ignorado)
+      cells[12] = Total
+      cells[13] = Pagante R$ (ignorado)
+
+    A data e fornecida externamente (data_ref = dia consultado).
+    """
+    registros: list = []
+    vistas: set = set()   # deduplicacao entre paginas
+
+    for html in htmls:
+        soup = BeautifulSoup(html, "lxml")
+
+        for row in soup.find_all("tr"):
+            cells = [td.get_text(strip=True)
+                     for td in row.find_all(["td", "th"], recursive=False)]
+
+            if len(cells) < 13:
+                continue
+
+            cod = cells[1].strip()
+
+            # Ignora header e totais
+            if cod in ("", "Linha", "Total"):
+                continue
+
+            # Apenas linhas com codigo numerico (podem ter letras: '010', '306')
+            if not cod:
+                continue
+
+            if cod in vistas:
+                continue
+            vistas.add(cod)
+
+            registros.append({
+                "data":       data_ref,
+                "linha_cod":  cod,
+                "linha_nome": cod,           # relatorio nao traz nome
+                "Comum":      _num(cells[2]),
+                "Escolar":    _num(cells[3]),
+                "VT":         _num(cells[4]),
+                "Gratuitos":  _num(cells[5]),
+                "Funcion.":   _num(cells[6]),
+                "Integ.":     _num(cells[7]),
+                "Pag/Cartao": _num(cells[8]),
+                "Pagantes":   _num(cells[10]),
+                "Total":      _num(cells[12]) if len(cells) > 12 else 0.0,
+            })
+
+    if not registros:
+        if htmls:
+            arq = DL_DIR / f"debug_mov_diario_{data_ref}.html"
+            arq.write_text(htmls[0], encoding="utf-8")
+            print(f"[!] Nenhum registro. HTML salvo: {arq.name}")
+        return None
+
+    df = pd.DataFrame(registros)
+    df = df.sort_values(["data", "linha_cod"]).reset_index(drop=True)
+    return df
+
+
+def salvar_mov_diario_linha(df: pd.DataFrame, db_path: Path = DB_PATH):
+    """Grava na tabela movimento_diario_por_linha (delete+insert por data)."""
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS movimento_diario_por_linha (
+            data         TEXT NOT NULL,
+            linha_cod    TEXT NOT NULL,
+            linha_nome   TEXT,
+            Comum        REAL DEFAULT 0,
+            Escolar      REAL DEFAULT 0,
+            "Funcion."   REAL DEFAULT 0,
+            Gratuitos    REAL DEFAULT 0,
+            "Integ."     REAL DEFAULT 0,
+            "Pag/Cartao" REAL DEFAULT 0,
+            Pagantes     REAL DEFAULT 0,
+            VT           REAL DEFAULT 0,
+            Total        REAL DEFAULT 0,
+            PRIMARY KEY (data, linha_cod)
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mdl_data "
+        "ON movimento_diario_por_linha(data)"
+    )
+    for dt in df["data"].unique():
+        conn.execute("DELETE FROM movimento_diario_por_linha WHERE data=?", (dt,))
+    n = 0
+    for _, row in df.iterrows():
+        conn.execute(
+            "INSERT INTO movimento_diario_por_linha "
+            "(data, linha_cod, linha_nome, Comum, Escolar, \"Funcion.\", "
+            " Gratuitos, \"Integ.\", \"Pag/Cartao\", Pagantes, VT, Total) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (row["data"], row["linha_cod"], row["linha_nome"],
+             float(row.get("Comum", 0) or 0),
+             float(row.get("Escolar", 0) or 0),
+             float(row.get("Funcion.", 0) or 0),
+             float(row.get("Gratuitos", 0) or 0),
+             float(row.get("Integ.", 0) or 0),
+             float(row.get("Pag/Cartao", 0) or 0),
+             float(row.get("Pagantes", 0) or 0),
+             float(row.get("VT", 0) or 0),
+             float(row.get("Total", 0) or 0))
+        )
+        n += 1
+    conn.commit()
+    conn.close()
+    print(f"[OK] movimento_diario_por_linha: {n} registros")
+    return n, 0
+
+
+def pipeline_mov_diario_linha(data_ini: str, data_fim: str, headless: bool = True):
+    """Movimento Diario por Linha (331) — dia a dia."""
+    print(f"\n{'='*60}")
+    print(f"  TDMax: Movimento Diario por Linha  |  {data_ini} a {data_fim}")
+    print(f"{'='*60}\n")
+
+    d_ini = datetime.strptime(data_ini, "%d/%m/%Y")
+    d_fim = datetime.strptime(data_fim, "%d/%m/%Y")
+    dias: list = []
+    d = d_ini
+    while d <= d_fim:
+        dias.append(d)
+        d += timedelta(days=1)
+
+    total = 0
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=headless)
+        context = browser.new_context()
+        page    = context.new_page()
+        try:
+            login(page)
+            for dia in dias:
+                data_str = dia.strftime("%d/%m/%Y")
+                data_db  = dia.strftime("%Y-%m-%d")
+                print(f"\n--- {data_str} ---")
+                htmls = _obter_htmls_paginado(
+                    context, 331, data_str, data_str,
+                    sinal="Total", debug_prefix="debug_mdl"
+                )
+                if not htmls:
+                    continue
+                df = parsear_mov_diario_linha(htmls, data_db)
+                if df is None or df.empty:
+                    print(f"[!] Nenhum registro para {data_str}")
+                    continue
+                print(f"[i] {df['linha_cod'].nunique()} linhas | "
+                      f"{df['Total'].sum():,.0f} passageiros")
+                n, _ = salvar_mov_diario_linha(df)
+                total += n
+                time.sleep(1)
+        except PWTimeout as e:
+            print(f"[X] Timeout: {e}")
+        except Exception as e:
+            print(f"[X] Erro: {e}")
+            import traceback; traceback.print_exc()
+        finally:
+            context.close()
+            browser.close()
+
+    print(f"\n[OK] Concluido: {total} registros totais")
+    return total
+
+
+def pipeline_mov_diario_linha_mensal(ano_mes: str, headless: bool = True):
+    """Movimento Diario por Linha para um mes inteiro. Formato: AAAA-MM"""
+    ano, mes = map(int, ano_mes.split("-"))
+    ultimo = calendar.monthrange(ano, mes)[1]
+    ini = datetime(ano, mes, 1).strftime("%d/%m/%Y")
+    fim = datetime(ano, mes, ultimo).strftime("%d/%m/%Y")
+    return pipeline_mov_diario_linha(ini, fim, headless=headless)
+
+
+def pipeline_mov_diario_linha_anual(ano: int, headless: bool = True):
+    """Movimento Diario por Linha para o ano inteiro, mes a mes."""
+    print(f"\n{'='*60}")
+    print(f"  TDMax: Movimento Diario por Linha -- Ano {ano}")
+    print(f"{'='*60}")
+
+    total = 0
+    for mes in range(1, 13):
+        ano_mes = f"{ano}-{mes:02d}"
+        print(f"\n--- Mes {mes:02d}/{ano} ---")
+        try:
+            n = pipeline_mov_diario_linha_mensal(ano_mes, headless=headless)
+            total += n if isinstance(n, int) else 0
+        except Exception as e:
+            print(f"[X] Erro: {e}")
+        time.sleep(2)
+
+    print(f"\n[OK] Ano {ano} concluido: {total} registros totais")
+    return total
+
+
 # ── STATUS DO BANCO ───────────────────────────────────────────────────────────
 
 def status_banco():
@@ -687,25 +1409,33 @@ def status_banco():
     for d, t in cur.fetchall():
         print(f"    {d}  {t:10,.0f}")
 
-    # Viagens por linha
-    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='viagens_por_linha'")
-    if cur.fetchone():
-        cur.execute("SELECT COUNT(*), MIN(data), MAX(data), SUM(viagens) FROM viagens_por_linha")
+    def _info_tabela(nome, col_sum, label_sum):
+        cur.execute(
+            f"SELECT name FROM sqlite_master WHERE type='table' AND name='{nome}'"
+        )
+        if not cur.fetchone():
+            return
+        cur.execute(f"SELECT COUNT(*), MIN(data), MAX(data), SUM({col_sum}) FROM {nome}")
         cnt2, dmin2, dmax2, total2 = cur.fetchone()
-        cur.execute("SELECT COUNT(DISTINCT data) FROM viagens_por_linha")
+        cur.execute(f"SELECT COUNT(DISTINCT data) FROM {nome}")
         dias2 = cur.fetchone()[0]
-        print(f"\n[viagens_por_linha]")
+        print(f"\n[{nome}]")
         print(f"  Registros  : {cnt2}  ({dias2} dias)")
         print(f"  Periodo    : {dmin2} a {dmax2}")
         if total2:
-            print(f"  Total viag : {total2:,.0f}")
+            print(f"  {label_sum:<11}: {total2:,.0f}")
         cur.execute(
-            "SELECT data, SUM(viagens) FROM viagens_por_linha "
-            "GROUP BY data ORDER BY data DESC LIMIT 5"
+            f"SELECT data, SUM({col_sum}) FROM {nome} "
+            f"GROUP BY data ORDER BY data DESC LIMIT 5"
         )
         print("  Ultimos 5 dias:")
         for d, t in cur.fetchall():
-            print(f"    {d}  {t:8,.0f} viagens")
+            print(f"    {d}  {t:10,.0f}")
+
+    _info_tabela("viagens_por_linha",          "viagens",    "Total viag")
+    _info_tabela("passageiros_por_linha",      "passageiros","Total pass")
+    _info_tabela("movimentacao_viagem",        "passageiros","Total pass")
+    _info_tabela("movimento_diario_por_linha", "Total",      "Total pass")
 
     conn.close()
 
@@ -720,15 +1450,21 @@ if __name__ == "__main__":
     parser.add_argument("--ano",      type=int, default=None)
     parser.add_argument("--visivel",  action="store_true")
     parser.add_argument("--status",   action="store_true")
-    parser.add_argument("--viagens",  action="store_true",
-                        help="Relatorio Viagens por Linha (em vez de Demanda por Dia)")
+    parser.add_argument("--viagens",           action="store_true",
+                        help="Viagens por Linha (Report 459)")
+    parser.add_argument("--passageiros-linha", action="store_true",
+                        help="Passageiros por Linha por dia (Report 226)")
+    parser.add_argument("--movimentacao",      action="store_true",
+                        help="Movimentacao por Viagem com horario (Report 285)")
+    parser.add_argument("--mov-diario-linha",  action="store_true",
+                        help="Movimento Diario por Linha (Report 331)")
     args = parser.parse_args()
 
-    hl = not args.visivel  # headless
+    hl = not args.visivel
 
-    hoje   = datetime.today()
-    fim_p  = args.fim    or (hoje - timedelta(days=1)).strftime("%d/%m/%Y")
-    ini_p  = args.inicio or (hoje - timedelta(days=7)).strftime("%d/%m/%Y")
+    hoje  = datetime.today()
+    fim_p = args.fim    or (hoje - timedelta(days=1)).strftime("%d/%m/%Y")
+    ini_p = args.inicio or (hoje - timedelta(days=7)).strftime("%d/%m/%Y")
 
     if args.status:
         status_banco()
@@ -737,6 +1473,25 @@ if __name__ == "__main__":
             pipeline_viagens_mensal(args.mes, headless=hl)
         else:
             pipeline_viagens(data_ini=ini_p, data_fim=fim_p, headless=hl)
+    elif args.passageiros_linha:
+        if args.ano:
+            pipeline_pass_linha_anual(args.ano, headless=hl)
+        elif args.mes:
+            pipeline_pass_linha_mensal(args.mes, headless=hl)
+        else:
+            pipeline_pass_linha(data_ini=ini_p, data_fim=fim_p, headless=hl)
+    elif args.movimentacao:
+        if args.mes:
+            pipeline_movimentacao_mensal(args.mes, headless=hl)
+        else:
+            pipeline_movimentacao(data_ini=ini_p, data_fim=fim_p, headless=hl)
+    elif getattr(args, "mov_diario_linha", False):
+        if args.ano:
+            pipeline_mov_diario_linha_anual(args.ano, headless=hl)
+        elif args.mes:
+            pipeline_mov_diario_linha_mensal(args.mes, headless=hl)
+        else:
+            pipeline_mov_diario_linha(data_ini=ini_p, data_fim=fim_p, headless=hl)
     elif args.ano:
         pipeline_anual(args.ano, headless=hl)
     elif args.mes:

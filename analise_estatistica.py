@@ -54,7 +54,7 @@ def br(n: float) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. CARREGA DADOS
 # ─────────────────────────────────────────────────────────────────────────────
-def carregar_dados() -> tuple[pd.DataFrame, pd.DataFrame]:
+def carregar_dados():
     conn = sqlite3.connect(DB_PATH)
 
     dd = pd.read_sql_query("SELECT * FROM demanda_diaria ORDER BY data", conn)
@@ -64,16 +64,35 @@ def carregar_dados() -> tuple[pd.DataFrame, pd.DataFrame]:
     dd["mes_nome"] = dd["mes_num"].map(MESES_PT)
     dd["dia_semana_pt"] = dd["dia_semana"].map(DIAS_PT)
     dd["ano_mes"] = dd["data"].dt.to_period("M")
-
-    # filtra Total zerado (dias sem dados)
     dd = dd[dd["Total"] > 0].copy()
 
-    vl = pd.read_sql_query("SELECT * FROM viagens_por_linha", conn)
-    vl["data"] = pd.to_datetime(vl["data"])
-    vl["viagens"] = pd.to_numeric(vl["viagens"], errors="coerce").fillna(0)
+    try:
+        vl = pd.read_sql_query("SELECT * FROM viagens_por_linha", conn)
+        vl["data"] = pd.to_datetime(vl["data"])
+        vl["viagens"] = pd.to_numeric(vl["viagens"], errors="coerce").fillna(0)
+        vl["dia_semana_pt"] = vl["data"].dt.day_name().map(DIAS_PT)
+    except Exception:
+        vl = None
+
+    try:
+        pl = pd.read_sql_query("SELECT * FROM passageiros_por_linha", conn)
+        pl["data"] = pd.to_datetime(pl["data"])
+        pl["passageiros"] = pd.to_numeric(pl["passageiros"], errors="coerce").fillna(0)
+        pl["dia_semana_pt"] = pl["data"].dt.day_name().map(DIAS_PT)
+        pl["ano_mes"] = pl["data"].dt.to_period("M")
+    except Exception:
+        pl = None
+
+    try:
+        mv = pd.read_sql_query("SELECT * FROM movimentacao_viagem", conn)
+        mv["data"] = pd.to_datetime(mv["data"])
+        mv["passageiros"] = pd.to_numeric(mv["passageiros"], errors="coerce").fillna(0)
+        mv["hora_int"] = pd.to_numeric(mv["hora"].str[:2], errors="coerce")
+    except Exception:
+        mv = None
 
     conn.close()
-    return dd, vl
+    return dd, vl, pl, mv
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -142,10 +161,38 @@ def estatisticas_por_linha(vl: pd.DataFrame) -> pd.DataFrame:
     return tab
 
 
+def estatisticas_passageiros_por_linha(pl: pd.DataFrame) -> pd.DataFrame:
+    grp = pl.groupby("linha_cod")["passageiros"]
+    tab = grp.agg(
+        Media="mean",
+        Mediana="median",
+        DesvPad="std",
+        Minimo="min",
+        Maximo="max",
+        Total="sum",
+        N_dias="count",
+    ).reset_index().sort_values("Total", ascending=False)
+    return tab
+
+
+def estatisticas_por_hora(mv: pd.DataFrame) -> pd.DataFrame:
+    grp = mv.groupby("hora_int")["passageiros"]
+    tab = grp.agg(
+        Total="sum",
+        Media="mean",
+        Mediana="median",
+        DesvPad="std",
+        N_viagens="count",
+    ).reset_index().sort_values("hora_int")
+    total_geral = tab["Total"].sum()
+    tab["Pct"] = tab["Total"] / total_geral * 100 if total_geral > 0 else 0
+    return tab
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. IMPRESSÃO DE RESULTADOS
 # ─────────────────────────────────────────────────────────────────────────────
-def imprimir_estatisticas(dd, vl):
+def imprimir_estatisticas(dd, vl, pl, mv):
     sep = "=" * 72
 
     print(f"\n{sep}")
@@ -190,18 +237,44 @@ def imprimir_estatisticas(dd, vl):
               f"{br(row['Minimo']):>10} {br(row['Maximo']):>10} "
               f"{br(row['Total_Mes']):>12}")
 
-    # ── Por linha ───────────────────────────────────────────────────────────
-    epl = estatisticas_por_linha(vl)
-    print("\n── VIAGENS POR LINHA (top 20 por total) ──")
-    print(f"{'Cod':<6} {'Nome':<40} {'N':>5} {'Média':>8} {'Mediana':>8} "
-          f"{'Desv.Pad':>9} {'Mín':>6} {'Máx':>6} {'Total':>10}")
-    print("-" * 110)
-    for _, row in epl.head(20).iterrows():
-        nome = str(row["linha_nome"])[:38]
-        print(f"{row['linha_cod']:<6} {nome:<40} {int(row['N_dias']):>5} "
-              f"{br(row['Media']):>8} {br(row['Mediana']):>8} "
-              f"{br(row['DesvPad']):>9} {int(row['Minimo']):>6} "
-              f"{int(row['Maximo']):>6} {int(row['Total']):>10}")
+    # ── Viagens por linha ───────────────────────────────────────────────────
+    if vl is not None:
+        epl = estatisticas_por_linha(vl)
+        print("\n── VIAGENS POR LINHA (top 20 por total) ──")
+        print(f"{'Cod':<6} {'Nome':<40} {'N':>5} {'Média':>8} {'Mediana':>8} "
+              f"{'Desv.Pad':>9} {'Mín':>6} {'Máx':>6} {'Total':>10}")
+        print("-" * 110)
+        for _, row in epl.head(20).iterrows():
+            nome = str(row["linha_nome"])[:38]
+            print(f"{row['linha_cod']:<6} {nome:<40} {int(row['N_dias']):>5} "
+                  f"{br(row['Media']):>8} {br(row['Mediana']):>8} "
+                  f"{br(row['DesvPad']):>9} {int(row['Minimo']):>6} "
+                  f"{int(row['Maximo']):>6} {int(row['Total']):>10}")
+
+    # ── Passageiros por linha ───────────────────────────────────────────────
+    if pl is not None:
+        eppl = estatisticas_passageiros_por_linha(pl)
+        print("\n── PASSAGEIROS POR LINHA (top 20 por total) ──")
+        print(f"{'Cod':<8} {'N dias':>7} {'Média/dia':>11} {'Mediana':>10} "
+              f"{'Desv.Pad':>10} {'Mín':>8} {'Máx':>8} {'Total':>12}")
+        print("-" * 82)
+        for _, row in eppl.head(20).iterrows():
+            print(f"{row['linha_cod']:<8} {int(row['N_dias']):>7} "
+                  f"{br(row['Media']):>11} {br(row['Mediana']):>10} "
+                  f"{br(row['DesvPad']):>10} {int(row['Minimo']):>8} "
+                  f"{int(row['Maximo']):>8} {int(row['Total']):>12}")
+
+    # ── Passageiros por hora ────────────────────────────────────────────────
+    if mv is not None:
+        eph = estatisticas_por_hora(mv)
+        print("\n── PASSAGEIROS POR HORA DO DIA ──")
+        print(f"{'Hora':>6} {'N viagens':>10} {'Total':>10} {'%':>7} "
+              f"{'Média/viag':>12} {'Mediana':>10}")
+        print("-" * 60)
+        for _, row in eph.iterrows():
+            print(f"{int(row['hora_int']):02d}:00 {int(row['N_viagens']):>10} "
+                  f"{int(row['Total']):>10} {row['Pct']:>6.1f}% "
+                  f"{br(row['Media']):>12} {br(row['Mediana']):>10}")
 
     print(f"\n{sep}")
     print("  Gráficos salvos em:", OUT_DIR)
@@ -472,15 +545,116 @@ def g12_media_viagens_linha_dia(vl):
     salvar(fig, "12_viagens_linha_dia_semana.png")
 
 
+def g13_top_passageiros_linha(pl):
+    """Barras horizontais: top 15 linhas por total de passageiros."""
+    eppl = estatisticas_passageiros_por_linha(pl).head(15)
+    fig, ax = plt.subplots(figsize=(10, 7))
+    bars = ax.barh(eppl["linha_cod"], eppl["Total"],
+                   color=PALETTE[1], alpha=0.82, edgecolor="white")
+    for bar, v in zip(bars, eppl["Total"]):
+        ax.text(bar.get_width() + 50, bar.get_y() + bar.get_height() / 2,
+                f"{v:,.0f}", va="center", fontsize=8)
+    ax.set_title("Top 15 Linhas por Total de Passageiros", fontsize=13, fontweight="bold")
+    ax.set_xlabel("Total de Passageiros")
+    ax.xaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{x:,.0f}"))
+    ax.invert_yaxis()
+    ax.grid(axis="x", alpha=0.3)
+    fig.tight_layout()
+    salvar(fig, "13_top_passageiros_linha.png")
+
+
+def g14_passageiros_por_hora(mv):
+    """Barras: total de passageiros por hora do dia."""
+    eph = estatisticas_por_hora(mv)
+    fig, ax = plt.subplots(figsize=(13, 5))
+    bars = ax.bar(eph["hora_int"], eph["Total"],
+                  color=PALETTE[0], alpha=0.82, edgecolor="white", width=0.7)
+    for bar, v in zip(bars, eph["Total"]):
+        if v > eph["Total"].max() * 0.05:
+            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 20,
+                    f"{v:,.0f}", ha="center", va="bottom", fontsize=7)
+    ax.set_title("Passageiros por Hora do Dia", fontsize=13, fontweight="bold")
+    ax.set_xlabel("Hora")
+    ax.set_ylabel("Total de Passageiros")
+    ax.set_xticks(range(0, 24))
+    ax.set_xticklabels([f"{h:02d}h" for h in range(24)], rotation=45, fontsize=8)
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{x:,.0f}"))
+    ax.grid(axis="y", alpha=0.3)
+    fig.tight_layout()
+    salvar(fig, "14_passageiros_por_hora.png")
+
+
+def g15_heatmap_hora_linha(mv):
+    """Heatmap: hora × top 10 linhas por passageiros."""
+    top10 = (mv.groupby("linha_cod")["passageiros"].sum()
+             .sort_values(ascending=False).head(10).index.tolist())
+    sub = mv[mv["linha_cod"].isin(top10)]
+    pivot = sub.pivot_table(values="passageiros", index="hora_int",
+                            columns="linha_cod", aggfunc="sum", fill_value=0)
+    pivot = pivot.reindex(sorted(pivot.index))
+
+    vmax = pivot.values.max() if pivot.values.max() > 0 else 1
+    fig, ax = plt.subplots(figsize=(13, 6))
+    im = ax.imshow(pivot.values, aspect="auto", cmap="YlOrRd",
+                   vmin=0, vmax=vmax)
+    ax.set_yticks(range(len(pivot.index)))
+    ax.set_yticklabels([f"{h:02d}h" for h in pivot.index], fontsize=8)
+    ax.set_xticks(range(len(pivot.columns)))
+    ax.set_xticklabels(pivot.columns, rotation=45, ha="right", fontsize=8)
+    for i in range(pivot.shape[0]):
+        for j in range(pivot.shape[1]):
+            val = pivot.values[i, j]
+            if val > 0:
+                cor = "white" if val > vmax * 0.65 else "black"
+                ax.text(j, i, f"{val:,.0f}", ha="center", va="center",
+                        fontsize=6.5, color=cor)
+    plt.colorbar(im, ax=ax, label="Passageiros", shrink=0.85)
+    ax.set_title("Heatmap: Passageiros por Hora × Linha (Top 10)", fontsize=13, fontweight="bold")
+    fig.tight_layout()
+    salvar(fig, "15_heatmap_hora_linha.png")
+
+
+def g16_passageiros_dia_semana_linha(pl):
+    """Barras agrupadas: média de passageiros por dia da semana — top 5 linhas."""
+    top5 = (pl.groupby("linha_cod")["passageiros"].sum()
+            .sort_values(ascending=False).head(5).index.tolist())
+    sub = pl[pl["linha_cod"].isin(top5)].copy()
+    ordem = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo"]
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    x = np.arange(len(ordem))
+    width = 0.15
+    for i, cod in enumerate(top5):
+        grp = sub[sub["linha_cod"] == cod].groupby("dia_semana_pt")["passageiros"].mean()
+        vals = [grp.get(d, 0) for d in ordem]
+        ax.bar(x + i * width, vals, width, label=f"Linha {cod}",
+               color=PALETTE[i % len(PALETTE)], alpha=0.82)
+    ax.set_xticks(x + width * 2)
+    ax.set_xticklabels(ordem)
+    ax.set_title("Média de Passageiros por Dia da Semana — Top 5 Linhas",
+                 fontsize=13, fontweight="bold")
+    ax.set_ylabel("Média de Passageiros")
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{x:,.0f}"))
+    ax.legend(fontsize=8)
+    ax.grid(axis="y", alpha=0.3)
+    fig.tight_layout()
+    salvar(fig, "16_passageiros_dia_semana_linha.png")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # MAIN
 # ─────────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     print("\nCarregando dados do banco...")
-    dd, vl = carregar_dados()
-    print(f"  demanda_diaria: {len(dd)} registros  |  viagens_por_linha: {len(vl)} registros")
+    dd, vl, pl, mv = carregar_dados()
 
-    imprimir_estatisticas(dd, vl)
+    resumo = [f"demanda_diaria: {len(dd)}"]
+    if vl is not None: resumo.append(f"viagens_por_linha: {len(vl)}")
+    if pl is not None: resumo.append(f"passageiros_por_linha: {len(pl)}")
+    if mv is not None: resumo.append(f"movimentacao_viagem: {len(mv)}")
+    print("  " + "  |  ".join(resumo))
+
+    imprimir_estatisticas(dd, vl, pl, mv)
 
     print("\nGerando gráficos...")
     g1_serie_temporal(dd)
@@ -490,10 +664,17 @@ if __name__ == "__main__":
     g5_total_mensal(dd)
     g6_histograma_total(dd)
     g7_heatmap_dia_mes(dd)
-    g8_top_linhas_viagens(vl)
-    g9_boxplot_linhas(vl)
+    if vl is not None:
+        g8_top_linhas_viagens(vl)
+        g9_boxplot_linhas(vl)
+        g12_media_viagens_linha_dia(vl)
     g10_minmax_mensal(dd)
     g11_desvio_padrao_categorias(dd)
-    g12_media_viagens_linha_dia(vl)
+    if pl is not None:
+        g13_top_passageiros_linha(pl)
+        g16_passageiros_dia_semana_linha(pl)
+    if mv is not None:
+        g14_passageiros_por_hora(mv)
+        g15_heatmap_hora_linha(mv)
 
     print(f"\nConcluído! {len(list(OUT_DIR.glob('*.png')))} gráficos salvos em: {OUT_DIR}")
